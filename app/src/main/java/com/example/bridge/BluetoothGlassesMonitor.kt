@@ -295,5 +295,15 @@ class BluetoothGlassesMonitor(private val context: Context) {
             }
             return runCatching { audioManager.isBluetoothScoOn }.getOrDefault(false)
         }
+
+        /**
+         * Returns true for any active voice/call/assistant audio mode, including
+         * MODE_IN_CALL (2), MODE_IN_COMMUNICATION (3), redirect modes (5/6),
+         * and Android 14–16 Gemini Live voice mode (MODE_7).
+         */
+        fun isVoiceAudioMode(audioManager: AudioManager): Boolean {
+            val mode = audioManager.mode
+            return mode != AudioManager.MODE_NORMAL && mode != AudioManager.MODE_RINGTONE
+        }
     }
 }

@@ -15,6 +15,7 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import android.text.TextUtils
+import android.view.KeyEvent
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import com.example.data.SecurePinStorage
@@ -246,7 +247,11 @@ class MuseCallAccessibilityService : AccessibilityService() {
         if (root != null) {
             val stillLiveEndCall = when (target) {
                 TargetAssistant.MUSE -> findEndCallNode(root)
-                TargetAssistant.GEMINI_LIVE -> findGeminiEndLiveNode(root)
+                TargetAssistant.GEMINI_LIVE -> findGeminiEndLiveNode(
+                    root = root,
+                    logDiagnostics = true,
+                    allowUnlabeledBottomRowFallback = true
+                )
             }
             if (stillLiveEndCall != null) {
                 val clickable = findClickableSelfOrAncestor(stillLiveEndCall) ?: stillLiveEndCall
@@ -392,6 +397,45 @@ class MuseCallAccessibilityService : AccessibilityService() {
         if (!processPendingAction(root, pending, TargetAssistant.GEMINI_LIVE, allowSettleDelay = true)) {
             scheduleRetryPolling()
         }
+    }
+
+    override fun onKeyEvent(event: KeyEvent?): Boolean {
+        if (event == null || event.action != KeyEvent.ACTION_DOWN || event.repeatCount > 0) {
+            return false
+        }
+        val keyCode = event.keyCode
+        val isBridgeMediaOrCallKey = when (keyCode) {
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+            KeyEvent.KEYCODE_MEDIA_NEXT,
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+            KeyEvent.KEYCODE_MEDIA_PLAY,
+            KeyEvent.KEYCODE_MEDIA_PAUSE,
+            KeyEvent.KEYCODE_MEDIA_STOP,
+            KeyEvent.KEYCODE_HEADSETHOOK,
+            KeyEvent.KEYCODE_ENDCALL,
+            KeyEvent.KEYCODE_CALL -> true
+            else -> false
+        }
+        if (!isBridgeMediaOrCallKey) {
+            return false
+        }
+
+        val sessionLikelyActive = BridgeRuntimeState.isCallSessionActive.value ||
+            MuseMediaListenerService.isGeminiLiveNotificationActive() ||
+            isLiveCallCurrentlyDetected()
+        if (!sessionLikelyActive) {
+            return false
+        }
+
+        val handled = MuseTriggerService.onHardwareKeyFromAccessibility(keyCode)
+        if (!handled) {
+            BridgeRuntimeState.addLog(
+                title = "In-Call A11y Key",
+                detail = KeyEvent.keyCodeToString(keyCode),
+                severity = LogSeverity.INFO
+            )
+        }
+        return handled
     }
 
     override fun onInterrupt() {
@@ -865,7 +909,11 @@ class MuseCallAccessibilityService : AccessibilityService() {
             }
 
             PendingAccessibilityAction.END_CALL -> {
-                val endNode = findGeminiEndLiveNode(root, logDiagnostics = true)
+                val endNode = findGeminiEndLiveNode(
+                    root = root,
+                    logDiagnostics = true,
+                    allowUnlabeledBottomRowFallback = true
+                )
                 if (endNode != null) {
                     val clickable = findClickableSelfOrAncestor(endNode) ?: endNode
                     val bounds = Rect().also { clickable.getBoundsInScreen(it) }
@@ -1723,7 +1771,8 @@ class MuseCallAccessibilityService : AccessibilityService() {
 
     private fun findGeminiEndLiveNode(
         root: AccessibilityNodeInfo,
-        logDiagnostics: Boolean = false
+        logDiagnostics: Boolean = false,
+        allowUnlabeledBottomRowFallback: Boolean = false
     ): AccessibilityNodeInfo? {
         if (!BridgeRuntimeState.isGeminiPackage(root.packageName?.toString())) return null
 
@@ -1807,8 +1856,13 @@ class MuseCallAccessibilityService : AccessibilityService() {
             val now = SystemClock.elapsedRealtime()
             if (now - lastDiagnosticLogElapsedMs > 2_000L) {
                 lastDiagnosticLogElapsedMs = now
-                val summary = bottomControls.joinToString(", ") {
-                    describeNodeWithBounds(it.node, it.bounds)
+                val summary = bottomControls.joinToString(", ") { item ->
+                    val labelTag = item.label.takeIf { it.isNotBlank() }?.take(24)
+                    if (labelTag != null) {
+                        "\"$labelTag\"@(${item.bounds.centerX()},${item.bounds.centerY()})"
+                    } else {
+                        describeNodeWithBounds(item.node, item.bounds)
+                    }
                 }
                 BridgeRuntimeState.addLog(
                     title = "Gemini Bottom Bar",
@@ -1818,7 +1872,7 @@ class MuseCallAccessibilityService : AccessibilityService() {
             }
         }
 
-        // Tier 1: Explicit semantic / ViewId match ("End", "End Live", "End conversation", "Close", etc.)
+        // Tier 1: Explicit semantic / ViewId / word-boundary match ("End", "End Live", "Close", etc.)
         if (semanticCandidates.isNotEmpty()) {
             val chosen = semanticCandidates
                 .filter { it.bounds.top >= bottomBarMinY }
@@ -1851,6 +1905,29 @@ class MuseCallAccessibilityService : AccessibilityService() {
                     return rightmost.node
                 }
             }
+
+            // Tier 3 (explicit END_CALL only): If Gemini Live's bottom buttons are completely unlabeled
+            // Compose Views on the live session screen (no EditText composer), pick the rightmost button
+            // in the lowest horizontal control row (where Gemini Live's red X End button always sits).
+            if (allowUnlabeledBottomRowFallback) {
+                val lowestRowMinY = (screenHeight * 0.72f).toInt()
+                val lowestControls = rowControls.filter { item ->
+                    item.bounds.top >= lowestRowMinY &&
+                        !isGeminiEndExcludedLabel(item.label) &&
+                        !matchesGeminiLiveKeyword(item.label)
+                }
+                if (lowestControls.size in 1..5) {
+                    val bottomMostY = lowestControls.maxOf { it.bounds.centerY() }
+                    val maxRowDeltaY = (screenHeight * 0.08f).toInt().coerceAtLeast(80)
+                    val bottomRow = lowestControls.filter {
+                        abs(it.bounds.centerY() - bottomMostY) <= maxRowDeltaY
+                    }
+                    val rightmost = bottomRow.maxByOrNull { it.bounds.centerX() }
+                    if (rightmost != null) {
+                        return rightmost.node
+                    }
+                }
+            }
         }
 
         return null
@@ -1866,12 +1943,14 @@ class MuseCallAccessibilityService : AccessibilityService() {
         if (isGeminiEndExcludedLabel(combinedLabel)) return false
         // Never mistake the "Start Live" / "Gemini Live" launcher button for an End button
         if (matchesGeminiLiveKeyword(combinedLabel) &&
-            !GEMINI_END_LIVE_KEYWORDS.any { combinedLabel.contains(it) }
+            !GEMINI_END_LIVE_KEYWORDS.any { combinedLabel.contains(it) } &&
+            !GEMINI_END_WORD_REGEX.containsMatchIn(combinedLabel)
         ) {
             return false
         }
 
         if (GEMINI_END_LIVE_KEYWORDS.any { combinedLabel.contains(it) }) return true
+        if (GEMINI_END_WORD_REGEX.containsMatchIn(combinedLabel)) return true
         if (GEMINI_END_EXACT_TOKENS.any { token ->
                 desc == token || text == token || combinedLabel == token
             }
@@ -2139,6 +2218,8 @@ class MuseCallAccessibilityService : AccessibilityService() {
             "disconnect"
         )
 
+        private val GEMINI_END_WORD_REGEX = Regex("\\b(end|close|exit|stop|leave|finish|dismiss)\\b")
+
         private val GEMINI_END_EXACT_TOKENS = listOf(
             "end",
             "close",
@@ -2158,9 +2239,9 @@ class MuseCallAccessibilityService : AccessibilityService() {
             "resume",
             "camera",
             "video",
-            "share screen",
-            "screen share",
-            "captions",
+            "share",
+            "screen",
+            "caption",
             "transcript",
             "flashlight",
             "switch camera",

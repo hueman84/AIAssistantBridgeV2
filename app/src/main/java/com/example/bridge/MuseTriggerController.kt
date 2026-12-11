@@ -87,20 +87,24 @@ object MuseTriggerController {
             TargetAssistant.GEMINI_LIVE -> !geminiNotifActive && a11yService?.isGeminiChatScreenIdleVisible() == true
             null -> a11yService?.isChatScreenStartCallVisible() == true
         }
-        val voipAudioActive = audioManager.mode == AudioManager.MODE_IN_COMMUNICATION ||
-            audioManager.mode == AudioManager.MODE_IN_CALL ||
+        val voipAudioActive = BluetoothGlassesMonitor.isVoiceAudioMode(audioManager) ||
             BluetoothGlassesMonitor.isScoAudioActive(audioManager)
         val recordingActive = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
             runCatching { audioManager.activeRecordingConfigurations.isNotEmpty() }.getOrDefault(false)
 
+        val isVolumeHangUp = source == TriggerSource.VOLUME_DOUBLE_SWIPE_DOWN && settings.volumeSwipeToEndCall
+        val isHangUpOnlySignal = source == TriggerSource.HEADSET_HANGUP_SIGNAL ||
+            source == TriggerSource.GLASSES_HFP_END ||
+            source == TriggerSource.VOLUME_DOUBLE_SWIPE_DOWN
+
         val geminiTrackedActive = candidateActiveTarget == TargetAssistant.GEMINI_LIVE &&
             BridgeRuntimeState.isCallSessionActive.value &&
             !startCallVisibleOnScreen &&
-            (isKeyguardLocked || voipAudioActive || recordingActive || audioManager.isMusicActive || a11yService?.isInGeminiWindow() == true)
+            (isKeyguardLocked || voipAudioActive || recordingActive || audioManager.isMusicActive || a11yService?.isInGeminiWindow() == true || isHangUpOnlySignal)
         val museTrackedActive = candidateActiveTarget == TargetAssistant.MUSE &&
             BridgeRuntimeState.isCallSessionActive.value &&
             !startCallVisibleOnScreen &&
-            (isKeyguardLocked || voipAudioActive)
+            (isKeyguardLocked || voipAudioActive || isHangUpOnlySignal)
 
         val callIsActive = detectedLiveTarget != null ||
             geminiNotifActive ||
@@ -111,10 +115,6 @@ object MuseTriggerController {
             BridgeRuntimeState.setCallSessionActive(false)
         }
         val activeTarget = candidateActiveTarget ?: targetAssistant
-        val isVolumeHangUp = source == TriggerSource.VOLUME_DOUBLE_SWIPE_DOWN && settings.volumeSwipeToEndCall
-        val isHangUpOnlySignal = source == TriggerSource.HEADSET_HANGUP_SIGNAL ||
-            source == TriggerSource.GLASSES_HFP_END ||
-            source == TriggerSource.VOLUME_DOUBLE_SWIPE_DOWN
         val shouldHangUp = (settings.triggerAgainToEndSession || isVolumeHangUp) &&
             callIsActive &&
             (isHangUpOnlySignal || activeTarget == targetAssistant)
@@ -175,6 +175,11 @@ object MuseTriggerController {
 
         // Hang-up-only Bluetooth signals must never accidentally start a new call
         if (isHangUpOnlySignal) {
+            BridgeRuntimeState.addLog(
+                title = "Hang-Up Skipped (${activeTarget.shortLabel})",
+                detail = "${source.label} · no active session detected (mode=${audioManager.mode})",
+                severity = LogSeverity.INFO
+            )
             return
         }
 

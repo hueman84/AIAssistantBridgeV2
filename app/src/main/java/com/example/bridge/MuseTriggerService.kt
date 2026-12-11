@@ -518,8 +518,7 @@ class MuseTriggerService : Service() {
             }
         }
 
-        val voipAudioActive = audioManager.mode == AudioManager.MODE_IN_COMMUNICATION ||
-            audioManager.mode == AudioManager.MODE_IN_CALL ||
+        val voipAudioActive = BluetoothGlassesMonitor.isVoiceAudioMode(audioManager) ||
             BluetoothGlassesMonitor.isScoAudioActive(audioManager)
 
         if (activeTarget == TargetAssistant.GEMINI_LIVE) {
@@ -686,10 +685,15 @@ class MuseTriggerService : Service() {
         }
     }
 
-    private fun restorePassiveMediaSession() {
+    private fun restorePassiveMediaSession(keepButtonPriority: Boolean = false) {
         isYieldedToMusic = false
         val session = ensureMediaSession()
-        session.setPlaybackState(buildPlaybackState(PlaybackState.STATE_PAUSED))
+        val playbackState = if (keepButtonPriority) {
+            PlaybackState.STATE_PLAYING
+        } else {
+            PlaybackState.STATE_PAUSED
+        }
+        session.setPlaybackState(buildPlaybackState(playbackState))
         session.isActive = true
         if (BridgeRuntimeState.isServiceRunning.value) {
             updateNotification(currentSettings)
@@ -706,8 +710,12 @@ class MuseTriggerService : Service() {
             postCallMusicWatcherJob = null
             reclaimFocusJob?.cancel()
             reclaimFocusJob = null
+            resetPendingVolumeSwipe()
+            seedBaselineStreamVolumes()
             abandonHeldMediaFocus()
-            restorePassiveMediaSession()
+            // Keep MediaSession active in STATE_PLAYING (with zero audio/focus held) so Android
+            // continues routing 1x/2x/3x temple tap gestures to us to end Gemini Live or Meta Muse.
+            restorePassiveMediaSession(keepButtonPriority = currentSettings.requiresMediaSession)
         }
     }
 
@@ -1109,16 +1117,17 @@ class MuseTriggerService : Service() {
         val hasOpenSwipeWindow = firstVolumeSwipeDownAtMs > 0L &&
             elapsedSinceFirst <= DOUBLE_SWIPE_DOWN_WINDOW_MS
 
-        // Any upward volume swipe cancels a pending first swipe-down
+        // Only an upward volume swipe on the SAME stream cancels a pending first swipe-down;
+        // ignore background drift on unrelated streams (e.g. Ring/Media syncing during mode switches).
         if (newVol > prevVol) {
-            if (hasOpenSwipeWindow) {
+            if (hasOpenSwipeWindow && streamType == firstVolumeSwipeStream) {
                 BridgeRuntimeState.addLog(
                     title = "Swipe #1 Canceled",
                     detail = "${streamLabel(streamType)} rose $prevVol → $newVol before 2nd swipe",
                     severity = LogSeverity.INFO
                 )
+                resetPendingVolumeSwipe()
             }
-            resetPendingVolumeSwipe()
             return
         }
 
@@ -1805,7 +1814,6 @@ class MuseTriggerService : Service() {
             AudioManager.STREAM_VOICE_CALL,
             STREAM_BLUETOOTH_SCO,
             AudioManager.STREAM_MUSIC,
-            AudioManager.STREAM_RING,
             STREAM_ASSISTANT
         )
 
@@ -1819,6 +1827,15 @@ class MuseTriggerService : Service() {
 
         fun releaseMediaFocusForCall() {
             instance?.prepareForActiveCall()
+        }
+
+        fun onHardwareKeyFromAccessibility(keyCode: Int): Boolean {
+            val svc = instance ?: return false
+            val now = SystemClock.elapsedRealtime()
+            if (now - svc.lastRawKeyHandledMs < 350L) {
+                return true
+            }
+            return svc.dispatchKeyCode(keyCode)
         }
 
         fun onMuseCallEnded(yieldToMusicFirst: Boolean = true) {
