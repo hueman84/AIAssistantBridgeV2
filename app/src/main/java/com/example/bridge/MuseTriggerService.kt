@@ -104,7 +104,10 @@ class MuseTriggerService : Service() {
             AudioManager.AUDIOFOCUS_LOSS,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 hasHeldMediaFocus = false
-                if (!isSelfPrimingAudio && !isActiveMuseCall()) {
+                if (!isSelfPrimingAudio &&
+                    !isActiveMuseCall() &&
+                    BridgeRuntimeState.getActivePendingAction() == PendingAccessibilityAction.NONE
+                ) {
                     // Immediately yield STATE_PLAYING so the active music player owns transport buttons while playing
                     mediaSession?.setPlaybackState(buildPlaybackState(PlaybackState.STATE_PAUSED))
                     onExternalMediaStartedPlaying()
@@ -358,36 +361,32 @@ class MuseTriggerService : Service() {
             }
 
             override fun onPlay() {
-                if (isActiveMuseCall()) {
+                val singleTarget = currentSettings.singleTapAction.toTargetAssistant()
+                if (singleTarget != null) {
+                    dispatchDedupedTransportTrigger(TriggerSource.SINGLE_TAP_PLAY_PAUSE, singleTarget)
+                } else if (isActiveMuseCall()) {
                     BridgeRuntimeState.addLog(
                         title = "In-Call Media Callback",
-                        detail = "Received onPlay() during active call",
+                        detail = "Received onPlay() during active session",
                         severity = LogSeverity.INFO
                     )
                 } else {
-                    val singleTarget = currentSettings.singleTapAction.toTargetAssistant()
-                    if (singleTarget != null) {
-                        dispatchDedupedTransportTrigger(TriggerSource.SINGLE_TAP_PLAY_PAUSE, singleTarget)
-                    } else {
-                        passThroughPlayToExternalMusic()
-                    }
+                    passThroughPlayToExternalMusic()
                 }
             }
 
             override fun onPause() {
-                if (isActiveMuseCall()) {
+                val singleTarget = currentSettings.singleTapAction.toTargetAssistant()
+                if (singleTarget != null) {
+                    dispatchDedupedTransportTrigger(TriggerSource.SINGLE_TAP_PLAY_PAUSE, singleTarget)
+                } else if (isActiveMuseCall()) {
                     BridgeRuntimeState.addLog(
                         title = "In-Call Media Callback",
-                        detail = "Received onPause() during active call",
+                        detail = "Received onPause() during active session",
                         severity = LogSeverity.INFO
                     )
                 } else {
-                    val singleTarget = currentSettings.singleTapAction.toTargetAssistant()
-                    if (singleTarget != null) {
-                        dispatchDedupedTransportTrigger(TriggerSource.SINGLE_TAP_PLAY_PAUSE, singleTarget)
-                    } else {
-                        passThroughPlayToExternalMusic()
-                    }
+                    passThroughPlayToExternalMusic()
                 }
             }
 
@@ -462,15 +461,39 @@ class MuseTriggerService : Service() {
         mediaSession?.setMetadata(metadata)
     }
 
+    private fun resolveActiveCallTarget(): TargetAssistant {
+        val a11yTarget = MuseCallAccessibilityService.getInstance()?.detectActiveLiveCallTarget()
+        if (a11yTarget != null) return a11yTarget
+        if (MuseMediaListenerService.isGeminiLiveNotificationActive()) {
+            return TargetAssistant.GEMINI_LIVE
+        }
+        return BridgeRuntimeState.activeCallTarget.value ?: currentSettings.defaultTargetAssistant
+    }
+
     private fun isActiveMuseCall(): Boolean {
         val a11y = MuseCallAccessibilityService.getInstance()
-        if (a11y?.isLiveCallCurrentlyDetected() == true) {
+        val detectedTarget = a11y?.detectActiveLiveCallTarget()
+        if (detectedTarget != null) {
+            if (!BridgeRuntimeState.isCallSessionActive.value ||
+                BridgeRuntimeState.activeCallTarget.value != detectedTarget
+            ) {
+                BridgeRuntimeState.setCallSessionActive(true, detectedTarget)
+            }
+            return true
+        }
+        if (MuseMediaListenerService.isGeminiLiveNotificationActive()) {
+            if (!BridgeRuntimeState.isCallSessionActive.value ||
+                BridgeRuntimeState.activeCallTarget.value != TargetAssistant.GEMINI_LIVE
+            ) {
+                BridgeRuntimeState.setCallSessionActive(true, TargetAssistant.GEMINI_LIVE)
+            }
             return true
         }
         if (!BridgeRuntimeState.isCallSessionActive.value) {
             return false
         }
 
+        val activeTarget = BridgeRuntimeState.activeCallTarget.value ?: TargetAssistant.MUSE
         val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         val isLocked = keyguardManager.isKeyguardLocked
         val now = SystemClock.elapsedRealtime()
@@ -480,21 +503,49 @@ class MuseTriggerService : Service() {
             Long.MAX_VALUE
         }
 
-        // If unlocked and Meta Muse is clearly back on the chat screen (Start Call icon visible, no End Call button),
-        // the call is definitely not active — self-heal stale call state so both 2x swipe start and music focus reclaim work.
-        if (!isLocked && a11y?.isChatScreenStartCallVisible() == true) {
-            if (callAgeMs >= STALE_CALL_CHAT_SCREEN_GRACE_MS) {
-                clearStaleCallSessionAndReclaimIfIdle()
+        // If unlocked and the active assistant is clearly back on its idle chat screen,
+        // self-heal stale call state so gesture triggers and music focus reclaim work cleanly.
+        if (!isLocked) {
+            val isBackOnIdleChat = when (activeTarget) {
+                TargetAssistant.MUSE -> a11y?.isChatScreenStartCallVisible() == true
+                TargetAssistant.GEMINI_LIVE -> a11y?.isGeminiChatScreenIdleVisible() == true
             }
-            return false
+            if (isBackOnIdleChat) {
+                if (callAgeMs >= STALE_CALL_CHAT_SCREEN_GRACE_MS) {
+                    clearStaleCallSessionAndReclaimIfIdle()
+                }
+                return false
+            }
+        }
+
+        val voipAudioActive = audioManager.mode == AudioManager.MODE_IN_COMMUNICATION ||
+            audioManager.mode == AudioManager.MODE_IN_CALL ||
+            BluetoothGlassesMonitor.isScoAudioActive(audioManager)
+
+        if (activeTarget == TargetAssistant.GEMINI_LIVE) {
+            // Gemini Live frequently uses assistant/media playback or mic capture with MODE_NORMAL
+            // rather than VoIP MODE_IN_COMMUNICATION/SCO, so check recording & Gemini window too.
+            val recordingActive = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                runCatching { audioManager.activeRecordingConfigurations.isNotEmpty() }.getOrDefault(false)
+            val geminiSignalActive = voipAudioActive ||
+                recordingActive ||
+                audioManager.isMusicActive ||
+                a11y?.isInGeminiWindow() == true
+            val geminiNoSignalGraceMs = if (isLocked) {
+                STALE_GEMINI_LOCKED_NO_AUDIO_GRACE_MS
+            } else {
+                STALE_GEMINI_NO_AUDIO_GRACE_MS
+            }
+            if (!geminiSignalActive && callAgeMs >= geminiNoSignalGraceMs) {
+                clearStaleCallSessionAndReclaimIfIdle()
+                return false
+            }
+            return true
         }
 
         // During a real Meta Muse call (even locked or backgrounded), VoIP audio (MODE_IN_COMMUNICATION / SCO)
         // is normally active. On lock screen, allow a longer grace window (15s) or active media stream so we don't
         // prematurely clear a live call before the user double-swipes to hang up.
-        val voipAudioActive = audioManager.mode == AudioManager.MODE_IN_COMMUNICATION ||
-            audioManager.mode == AudioManager.MODE_IN_CALL ||
-            BluetoothGlassesMonitor.isScoAudioActive(audioManager)
         val noAudioGraceMs = if (isLocked) {
             STALE_CALL_LOCKED_NO_AUDIO_GRACE_MS
         } else {
@@ -648,6 +699,9 @@ class MuseTriggerService : Service() {
     private fun prepareForActiveCall() {
         serviceScope.launch {
             postCallYieldUntilMs = 0L
+            externalMediaWasPlaying = false
+            externalMusicWatcherJob?.cancel()
+            externalMusicWatcherJob = null
             postCallMusicWatcherJob?.cancel()
             postCallMusicWatcherJob = null
             reclaimFocusJob?.cancel()
@@ -824,7 +878,12 @@ class MuseTriggerService : Service() {
     }
 
     private fun handleExternalPlaybackChanged(configs: List<AudioPlaybackConfiguration>) {
-        if (isSelfPrimingAudio) return
+        if (isSelfPrimingAudio ||
+            isActiveMuseCall() ||
+            BridgeRuntimeState.getActivePendingAction() != PendingAccessibilityAction.NONE
+        ) {
+            return
+        }
 
         val now = SystemClock.elapsedRealtime()
         // During the post-call yield settle window, ignore Meta Muse hang-up chimes & let postCallMusicWatcherJob
@@ -908,15 +967,17 @@ class MuseTriggerService : Service() {
             connectedLongEnough &&
             callAgeMs >= MIN_CALL_AGE_FOR_HFP_HANGUP_MS
         ) {
+            val activeTarget = resolveActiveCallTarget()
             BridgeRuntimeState.addLog(
                 title = "Glasses Ended HFP Audio",
-                detail = "$sourceDetail · ending Meta Muse call",
+                detail = "$sourceDetail · ending ${activeTarget.displayName}",
                 severity = LogSeverity.TRIGGER
             )
             MuseTriggerController.handleTrigger(
                 context = applicationContext,
                 source = TriggerSource.GLASSES_HFP_END,
-                settings = currentSettings
+                settings = currentSettings,
+                targetAssistant = activeTarget
             )
         } else {
             BridgeRuntimeState.addLog(
@@ -1024,7 +1085,7 @@ class MuseTriggerService : Service() {
         }
         lastKnownStreamVolumes[streamType] = newVol
 
-        // 2x Volume Swipe Down is strictly for hanging up an active Meta Muse call
+        // 2x Volume Swipe Down ends whichever voice session is active (Meta Muse OR Gemini Live)
         val callActive = isActiveMuseCall()
         if (!callActive || !currentSettings.volumeSwipeToEndCall) {
             resetPendingVolumeSwipe()
@@ -1109,6 +1170,7 @@ class MuseTriggerService : Service() {
 
         val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         val lockedSuffix = if (keyguardManager.isKeyguardLocked) " · locked" else ""
+        val activeTarget = resolveActiveCallTarget()
 
         when {
             !confirmedPrecedingQuantizedSwipe && (!hasOpenSwipeWindow) -> {
@@ -1128,9 +1190,17 @@ class MuseTriggerService : Service() {
                         )
                     }
                 }
+                if (callActive && activeTarget == TargetAssistant.GEMINI_LIVE && streamType != AudioManager.STREAM_MUSIC) {
+                    runCatching {
+                        preSwipeVolumes.putIfAbsent(
+                            AudioManager.STREAM_MUSIC,
+                            audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+                        )
+                    }
+                }
                 BridgeRuntimeState.addLog(
                     title = "Volume Swipe Down (1/2)",
-                    detail = "${streamLabel(streamType)} $prevVol → $newVol$lockedSuffix · swipe down again to hang up",
+                    detail = "${streamLabel(streamType)} $prevVol → $newVol$lockedSuffix · swipe down again to end ${activeTarget.shortLabel}",
                     severity = LogSeverity.INFO
                 )
             }
@@ -1141,7 +1211,7 @@ class MuseTriggerService : Service() {
             }
 
             else -> {
-                // Second quick swipe down within window -> Hang Up & restore original call volume!
+                // Second quick swipe down within window -> End active session & restore original volume!
                 val volumesToRestore = preSwipeVolumes.toMap()
                 resetPendingVolumeSwipe()
                 ignoreVolumeEventsUntilMs = now + RESTORE_VOLUME_IGNORE_MS
@@ -1150,13 +1220,14 @@ class MuseTriggerService : Service() {
 
                 BridgeRuntimeState.addLog(
                     title = "2× Volume Swipe Down",
-                    detail = "Hanging up Meta Muse$lockedSuffix & restoring ${streamLabel(streamType)} volume",
+                    detail = "Ending ${activeTarget.displayName}$lockedSuffix & restoring ${streamLabel(streamType)} volume",
                     severity = LogSeverity.TRIGGER
                 )
                 MuseTriggerController.handleTrigger(
                     context = applicationContext,
                     source = TriggerSource.VOLUME_DOUBLE_SWIPE_DOWN,
                     settings = currentSettings,
+                    targetAssistant = activeTarget,
                     bypassCooldown = true
                 )
             }
@@ -1240,12 +1311,12 @@ class MuseTriggerService : Service() {
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
             KeyEvent.KEYCODE_MEDIA_PLAY,
             KeyEvent.KEYCODE_MEDIA_PAUSE -> {
-                if (!isCallActive) {
-                    val singleTarget = currentSettings.singleTapAction.toTargetAssistant()
-                    if (singleTarget != null) {
-                        matchedSource = TriggerSource.SINGLE_TAP_PLAY_PAUSE
-                        matchedTarget = singleTarget
-                    } else if (MuseMediaListenerService.isEnabled(applicationContext)) {
+                val singleTarget = currentSettings.singleTapAction.toTargetAssistant()
+                if (singleTarget != null) {
+                    matchedSource = TriggerSource.SINGLE_TAP_PLAY_PAUSE
+                    matchedTarget = singleTarget
+                } else if (!isCallActive) {
+                    if (MuseMediaListenerService.isEnabled(applicationContext)) {
                         passThroughPlayToExternalMusic()
                         return true
                     } else {
@@ -1722,6 +1793,8 @@ class MuseTriggerService : Service() {
         private const val STALE_CALL_CHAT_SCREEN_GRACE_MS = 3_500L
         private const val STALE_CALL_NO_AUDIO_GRACE_MS = 6_000L
         private const val STALE_CALL_LOCKED_NO_AUDIO_GRACE_MS = 15_000L
+        private const val STALE_GEMINI_NO_AUDIO_GRACE_MS = 25_000L
+        private const val STALE_GEMINI_LOCKED_NO_AUDIO_GRACE_MS = 45_000L
         private const val ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION"
         private const val EXTRA_VOLUME_STREAM_TYPE = "android.media.EXTRA_VOLUME_STREAM_TYPE"
         private const val EXTRA_VOLUME_STREAM_VALUE = "android.media.EXTRA_VOLUME_STREAM_VALUE"
@@ -1732,7 +1805,8 @@ class MuseTriggerService : Service() {
             AudioManager.STREAM_VOICE_CALL,
             STREAM_BLUETOOTH_SCO,
             AudioManager.STREAM_MUSIC,
-            AudioManager.STREAM_RING
+            AudioManager.STREAM_RING,
+            STREAM_ASSISTANT
         )
 
         const val ACTION_START = "com.example.bridge.action.START"

@@ -46,6 +46,7 @@ class MuseCallAccessibilityService : AccessibilityService() {
     private var startCallRetriesRemaining: Int = 0
     private var missingMuseWindowChecks: Int = 0
     private var endCallRetryPending: Boolean = false
+    private var endCallRetryTarget: TargetAssistant = TargetAssistant.MUSE
     private var pendingRelockAfterVerifiedStart: Boolean = false
     private var pendingRelockAfterVerifiedEnd: Boolean = false
 
@@ -233,6 +234,7 @@ class MuseCallAccessibilityService : AccessibilityService() {
     private val verifyEndCallRunnable = Runnable {
         if (!endCallRetryPending) return@Runnable
         endCallRetryPending = false
+        val target = endCallRetryTarget
 
         val keyguardManager = getSystemService(Context.KEYGUARD_SERVICE) as KeyguardManager
         if (keyguardManager.isKeyguardLocked) {
@@ -240,21 +242,37 @@ class MuseCallAccessibilityService : AccessibilityService() {
             return@Runnable
         }
 
-        val root = rootInActiveWindow
-        if (root != null && root.packageName?.toString() == BridgeRuntimeState.MUSE_PACKAGE_NAME) {
-            val stillLiveEndCall = findEndCallNode(root)
+        val root = findTargetWindowRoot(target)
+        if (root != null) {
+            val stillLiveEndCall = when (target) {
+                TargetAssistant.MUSE -> findEndCallNode(root)
+                TargetAssistant.GEMINI_LIVE -> findGeminiEndLiveNode(root)
+            }
             if (stillLiveEndCall != null) {
-                val bounds = Rect().also { stillLiveEndCall.getBoundsInScreen(it) }
-                if (dispatchTapGesture(bounds.exactCenterX(), bounds.exactCenterY())) {
+                val clickable = findClickableSelfOrAncestor(stillLiveEndCall) ?: stillLiveEndCall
+                val bounds = Rect().also { clickable.getBoundsInScreen(it) }
+                val retried = dispatchTapGesture(bounds.exactCenterX(), bounds.exactCenterY()) ||
+                    performDirectTap(clickable, bounds) != null
+                if (retried) {
                     lastAutoClickElapsedMs = SystemClock.elapsedRealtime()
                     lastAutoClickAction = PendingAccessibilityAction.END_CALL
                     BridgeRuntimeState.setCallSessionActive(false)
                     BridgeRuntimeState.addLog(
-                        title = "Retried Hang-Up Tap",
-                        detail = "End Call stayed visible; dispatched gesture tap at @(${bounds.centerX()},${bounds.centerY()})",
+                        title = "Retried ${target.shortLabel} Hang-Up Tap",
+                        detail = "End button stayed visible; dispatched gesture tap at @(${bounds.centerX()},${bounds.centerY()})",
                         severity = LogSeverity.SUCCESS
                     )
                 }
+            }
+        } else if (target == TargetAssistant.GEMINI_LIVE && MuseMediaListenerService.isGeminiLiveNotificationActive()) {
+            val notifAction = MuseMediaListenerService.endGeminiLiveViaNotification()
+            if (notifAction != null) {
+                BridgeRuntimeState.setCallSessionActive(false)
+                BridgeRuntimeState.addLog(
+                    title = "Retried Gemini End (Notification)",
+                    detail = "Invoked \"$notifAction\" notification action",
+                    severity = LogSeverity.SUCCESS
+                )
             }
         }
 
@@ -270,7 +288,7 @@ class MuseCallAccessibilityService : AccessibilityService() {
             BridgeRuntimeState.addLog(
                 title = if (locked) "Re-Locked Screen" else "Re-Lock Skipped",
                 detail = if (locked) {
-                    "Locked phone after Muse action; Bluetooth voice stays active"
+                    "Locked phone after assistant action; Bluetooth voice stays active"
                 } else {
                     "System declined GLOBAL_ACTION_LOCK_SCREEN"
                 },
@@ -342,12 +360,34 @@ class MuseCallAccessibilityService : AccessibilityService() {
         }
 
         // Gemini Live package event (com.google.android.apps.bard or com.google.android.googlequicksearchbox)
+        val root = findGeminiWindowRoot() ?: event.source ?: return
+        if (!BridgeRuntimeState.isGeminiPackage(root.packageName?.toString())) return
+
+        val geminiLiveDetected = findGeminiEndLiveNode(root) != null
+        val isBackOnGeminiChat = !geminiLiveDetected && isGeminiIdleChatScreen(root)
+        val justTappedEndCall = lastAutoClickAction == PendingAccessibilityAction.END_CALL &&
+            now - lastAutoClickElapsedMs < 4_000L
+
+        if (geminiLiveDetected && !justTappedEndCall) {
+            if (!BridgeRuntimeState.isCallSessionActive.value ||
+                BridgeRuntimeState.activeCallTarget.value != TargetAssistant.GEMINI_LIVE
+            ) {
+                BridgeRuntimeState.setCallSessionActive(true, TargetAssistant.GEMINI_LIVE)
+                MuseTriggerService.releaseMediaFocusForCall()
+            }
+        } else if (isBackOnGeminiChat &&
+            BridgeRuntimeState.isCallSessionActive.value &&
+            BridgeRuntimeState.activeCallTarget.value == TargetAssistant.GEMINI_LIVE &&
+            now - lastAutoClickElapsedMs > 4_000L &&
+            !MuseMediaListenerService.isGeminiLiveNotificationActive()
+        ) {
+            BridgeRuntimeState.setCallSessionActive(false)
+            MuseTriggerService.onMuseCallEnded()
+        }
+
         val pending = BridgeRuntimeState.getActivePendingAction()
         val armedTarget = BridgeRuntimeState.getArmedTarget()
         if (pending == PendingAccessibilityAction.NONE || armedTarget != TargetAssistant.GEMINI_LIVE) return
-
-        val root = findTargetWindowRoot(TargetAssistant.GEMINI_LIVE) ?: event.source ?: return
-        if (!BridgeRuntimeState.isGeminiPackage(root.packageName?.toString())) return
 
         if (!processPendingAction(root, pending, TargetAssistant.GEMINI_LIVE, allowSettleDelay = true)) {
             scheduleRetryPolling()
@@ -571,22 +611,47 @@ class MuseCallAccessibilityService : AccessibilityService() {
         return processPendingAction(root, action, target, allowSettleDelay = allowSettleDelay)
     }
 
+    fun detectActiveLiveCallTarget(): TargetAssistant? {
+        val active = rootInActiveWindow
+        val activePkg = active?.packageName?.toString()
+        if (active != null && activePkg == BridgeRuntimeState.MUSE_PACKAGE_NAME && findEndCallNode(active) != null) {
+            return TargetAssistant.MUSE
+        }
+        if (active != null && BridgeRuntimeState.isGeminiPackage(activePkg) && findGeminiEndLiveNode(active) != null) {
+            return TargetAssistant.GEMINI_LIVE
+        }
+
+        findMuseWindowRoot()?.let { museRoot ->
+            if (findEndCallNode(museRoot) != null) {
+                return TargetAssistant.MUSE
+            }
+        }
+        findGeminiWindowRoot()?.let { geminiRoot ->
+            if (findGeminiEndLiveNode(geminiRoot) != null) {
+                return TargetAssistant.GEMINI_LIVE
+            }
+        }
+        return null
+    }
+
     fun isLiveCallCurrentlyDetected(): Boolean {
-        val root = rootInActiveWindow ?: return false
-        val pkg = root.packageName?.toString()
-        if (pkg == BridgeRuntimeState.MUSE_PACKAGE_NAME) {
-            return findEndCallNode(root) != null
-        }
-        if (BridgeRuntimeState.isGeminiPackage(pkg)) {
-            return findGeminiEndLiveNode(root) != null
-        }
-        return false
+        return detectActiveLiveCallTarget() != null
     }
 
     fun isChatScreenStartCallVisible(): Boolean {
         val root = rootInActiveWindow ?: return false
         if (root.packageName?.toString() != BridgeRuntimeState.MUSE_PACKAGE_NAME) return false
         return findEndCallNode(root) == null && findTopRightTelephoneCandidate(root) != null
+    }
+
+    fun isGeminiChatScreenIdleVisible(): Boolean {
+        val root = rootInActiveWindow ?: return false
+        if (!BridgeRuntimeState.isGeminiPackage(root.packageName?.toString())) return false
+        return findGeminiEndLiveNode(root) == null && isGeminiIdleChatScreen(root)
+    }
+
+    fun isInGeminiWindow(): Boolean {
+        return findGeminiWindowRoot() != null
     }
 
     private fun scheduleRetryPolling() {
@@ -718,6 +783,7 @@ class MuseCallAccessibilityService : AccessibilityService() {
                         val shouldRelock = BridgeRuntimeState.consumeRelockAfterCall()
                         pendingRelockAfterVerifiedEnd = shouldRelock
                         endCallRetryPending = true
+                        endCallRetryTarget = TargetAssistant.MUSE
                         mainHandler.removeCallbacks(verifyEndCallRunnable)
                         mainHandler.postDelayed(verifyEndCallRunnable, VERIFY_END_CALL_DELAY_MS)
                         return true
@@ -752,6 +818,21 @@ class MuseCallAccessibilityService : AccessibilityService() {
     ): Boolean {
         return when (action) {
             PendingAccessibilityAction.START_CALL -> {
+                if (findGeminiEndLiveNode(root) != null) {
+                    BridgeRuntimeState.clearPendingAction()
+                    stopScanTimers()
+                    BridgeRuntimeState.setCallSessionActive(true, TargetAssistant.GEMINI_LIVE)
+                    BridgeRuntimeState.addLog(
+                        title = "Gemini Live Already Active",
+                        detail = "Detected active End Live button in Gemini; skipped auto-tap",
+                        severity = LogSeverity.INFO
+                    )
+                    if (BridgeRuntimeState.consumeRelockAfterCall()) {
+                        scheduleRelock(RE_LOCK_DELAY_MS)
+                    }
+                    return true
+                }
+
                 val match = findGeminiLiveButtonCandidate(root) ?: return false
 
                 if (allowSettleDelay) {
@@ -784,20 +865,47 @@ class MuseCallAccessibilityService : AccessibilityService() {
             }
 
             PendingAccessibilityAction.END_CALL -> {
-                val endNode = findGeminiEndLiveNode(root) ?: return false
-                val clickable = findClickableSelfOrAncestor(endNode) ?: endNode
-                val bounds = Rect().also { clickable.getBoundsInScreen(it) }
-                val tappedMethod = performDirectTap(clickable, bounds)
-                if (tappedMethod != null) {
+                val endNode = findGeminiEndLiveNode(root, logDiagnostics = true)
+                if (endNode != null) {
+                    val clickable = findClickableSelfOrAncestor(endNode) ?: endNode
+                    val bounds = Rect().also { clickable.getBoundsInScreen(it) }
+                    val tappedMethod = performDirectTap(clickable, bounds)
+                    if (tappedMethod != null) {
+                        lastAutoClickElapsedMs = now
+                        lastAutoClickAction = PendingAccessibilityAction.END_CALL
+                        BridgeRuntimeState.clearPendingAction()
+                        stopScanTimers()
+                        BridgeRuntimeState.setCallSessionActive(false)
+                        MuseTriggerController.endAudioSession(applicationContext, reason = "Ended Gemini Live")
+                        BridgeRuntimeState.addLog(
+                            title = "Auto-Ended Gemini Live",
+                            detail = "Clicked ($tappedMethod) ${describeNodeWithBounds(clickable, bounds)}",
+                            severity = LogSeverity.SUCCESS
+                        )
+                        val shouldRelock = BridgeRuntimeState.consumeRelockAfterCall()
+                        pendingRelockAfterVerifiedEnd = shouldRelock
+                        endCallRetryPending = true
+                        endCallRetryTarget = TargetAssistant.GEMINI_LIVE
+                        mainHandler.removeCallbacks(verifyEndCallRunnable)
+                        mainHandler.postDelayed(verifyEndCallRunnable, VERIFY_END_CALL_DELAY_MS)
+                        return true
+                    }
+                    return false
+                }
+
+                // Fallback: if Gemini is minimized/on chat screen while Live runs in background,
+                // try invoking the ongoing Gemini Live notification's End action.
+                val notifEndAction = MuseMediaListenerService.endGeminiLiveViaNotification()
+                if (notifEndAction != null) {
                     lastAutoClickElapsedMs = now
                     lastAutoClickAction = PendingAccessibilityAction.END_CALL
                     BridgeRuntimeState.clearPendingAction()
                     stopScanTimers()
                     BridgeRuntimeState.setCallSessionActive(false)
-                    MuseTriggerController.endAudioSession(applicationContext, reason = "Ended Gemini Live")
+                    MuseTriggerController.endAudioSession(applicationContext, reason = "Ended Gemini Live ($notifEndAction)")
                     BridgeRuntimeState.addLog(
-                        title = "Auto-Ended Gemini Live",
-                        detail = "Clicked ($tappedMethod) ${describeNodeWithBounds(clickable, bounds)}",
+                        title = "Ended Gemini Live (Notification)",
+                        detail = "Invoked \"$notifEndAction\" on ongoing Gemini Live notification",
                         severity = LogSeverity.SUCCESS
                     )
                     if (BridgeRuntimeState.consumeRelockAfterCall()) {
@@ -805,6 +913,20 @@ class MuseCallAccessibilityService : AccessibilityService() {
                     }
                     return true
                 }
+
+                // If Gemini is positively back on the normal chat screen and no Live notification is active,
+                // treat the session as already ended.
+                if (isGeminiIdleChatScreen(root) && !MuseMediaListenerService.isGeminiLiveNotificationActive()) {
+                    BridgeRuntimeState.clearPendingAction()
+                    stopScanTimers()
+                    BridgeRuntimeState.setCallSessionActive(false)
+                    MuseTriggerController.endAudioSession(applicationContext, reason = "Gemini Live already ended")
+                    if (BridgeRuntimeState.consumeRelockAfterCall()) {
+                        scheduleRelock(RE_LOCK_AFTER_END_CALL_MS)
+                    }
+                    return true
+                }
+
                 false
             }
 
@@ -1580,58 +1702,188 @@ class MuseCallAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun findGeminiEndLiveNode(root: AccessibilityNodeInfo): AccessibilityNodeInfo? {
+    private fun isGeminiIdleChatScreen(root: AccessibilityNodeInfo): Boolean {
+        if (!BridgeRuntimeState.isGeminiPackage(root.packageName?.toString())) return false
+        val displayMetrics = resources.displayMetrics
+        val screenHeight = displayMetrics.heightPixels.coerceAtLeast(1)
+        val bottomAreaMinY = (screenHeight * 0.55f).toInt()
+        val bounds = Rect()
+
+        val nodes = collectAllNodes(root)
+        val hasBottomTextComposer = nodes.any { node ->
+            if (!node.isVisibleToUser || !node.isEnabled) return@any false
+            val cls = node.className?.toString().orEmpty()
+            val isEditable = node.isEditable || cls.contains("EditText", ignoreCase = true)
+            if (!isEditable) return@any false
+            node.getBoundsInScreen(bounds)
+            bounds.top >= bottomAreaMinY && bounds.height() >= 24
+        }
+        return hasBottomTextComposer
+    }
+
+    private fun findGeminiEndLiveNode(
+        root: AccessibilityNodeInfo,
+        logDiagnostics: Boolean = false
+    ): AccessibilityNodeInfo? {
         if (!BridgeRuntimeState.isGeminiPackage(root.packageName?.toString())) return null
 
         val displayMetrics = resources.displayMetrics
         val screenWidth = displayMetrics.widthPixels.coerceAtLeast(1)
         val screenHeight = displayMetrics.heightPixels.coerceAtLeast(1)
-        val bottomHalfMinY = (screenHeight * 0.62f).toInt()
-        val maxBtnWidth = (screenWidth * 0.40f).toInt()
-        val maxBtnHeight = (screenHeight * 0.15f).toInt()
+        val bottomHalfMinY = (screenHeight * 0.55f).toInt()
+        val bottomBarMinY = (screenHeight * 0.65f).toInt()
+        val maxBtnWidth = (screenWidth * 0.45f).toInt()
+        val maxBtnHeight = (screenHeight * 0.16f).toInt()
         val boundsCheck = Rect()
 
         val nodes = collectAllNodes(root)
-        val match = nodes.firstOrNull { node ->
-            if (!node.isVisibleToUser || !node.isEnabled) return@firstOrNull false
-            val cls = node.className?.toString().orEmpty()
-            val isControl = node.isClickable ||
-                cls.contains("Button", ignoreCase = true) ||
-                cls.contains("ImageButton", ignoreCase = true)
-            if (!isControl) return@firstOrNull false
+        val seenBounds = HashSet<String>()
+        val bottomControls = ArrayList<TopRightItem>()
+        val semanticCandidates = ArrayList<TopRightItem>()
+        var hasBottomTextComposer = false
 
+        for (node in nodes) {
+            if (!node.isVisibleToUser || !node.isEnabled) continue
+
+            val cls = node.className?.toString().orEmpty()
             node.getBoundsInScreen(boundsCheck)
             if (boundsCheck.left < 0 || boundsCheck.right > screenWidth ||
-                boundsCheck.top < bottomHalfMinY || boundsCheck.bottom > screenHeight
+                boundsCheck.top < 0 || boundsCheck.bottom > screenHeight
             ) {
-                return@firstOrNull false
+                continue
             }
+
+            if ((node.isEditable || cls.contains("EditText", ignoreCase = true)) &&
+                boundsCheck.top >= bottomHalfMinY &&
+                boundsCheck.height() >= 24
+            ) {
+                hasBottomTextComposer = true
+            }
+
+            if (boundsCheck.top < bottomHalfMinY) continue
             if (boundsCheck.width() !in 24..maxBtnWidth || boundsCheck.height() !in 24..maxBtnHeight) {
-                return@firstOrNull false
+                continue
+            }
+
+            val isControl = node.isClickable ||
+                cls.contains("Button", ignoreCase = true) ||
+                cls.contains("ImageButton", ignoreCase = true) ||
+                cls.contains("ImageView", ignoreCase = true)
+            val clickable = findClickableSelfOrAncestor(node) ?: if (isControl) node else null
+            if (clickable == null) continue
+
+            val clickBounds = Rect().also { clickable.getBoundsInScreen(it) }
+            if (clickBounds.left < 0 || clickBounds.right > screenWidth ||
+                clickBounds.top < bottomHalfMinY || clickBounds.bottom > screenHeight ||
+                clickBounds.width() !in 24..maxBtnWidth ||
+                clickBounds.height() !in 24..maxBtnHeight
+            ) {
+                continue
             }
 
             val desc = node.contentDescription?.toString()?.trim()?.lowercase().orEmpty()
-            val text = node.text?.toString()?.trim()?.lowercase()?.takeIf { it.length <= 24 }.orEmpty()
+            val text = node.text?.toString()?.trim()?.lowercase()?.takeIf { it.length <= 28 }.orEmpty()
             val viewId = node.viewIdResourceName?.substringAfterLast('/')?.lowercase().orEmpty()
             val ownLabel = "$desc $text $viewId".trim()
-            if (ownLabel.isBlank() ||
-                ownLabel.contains("mute") ||
-                ownLabel.contains("hold") ||
-                ownLabel.contains("pause") ||
-                ownLabel.contains("camera") ||
-                ownLabel.contains("video")
-            ) {
-                return@firstOrNull false
+            val subtreeLabel = collectSubtreeLabels(clickable)
+            val combinedLabel = when {
+                ownLabel.isNotBlank() && subtreeLabel.isNotBlank() && !subtreeLabel.contains(ownLabel) ->
+                    "$ownLabel $subtreeLabel"
+                subtreeLabel.isNotBlank() -> subtreeLabel
+                else -> ownLabel
             }
 
-            GEMINI_END_LIVE_KEYWORDS.any { ownLabel.contains(it) } ||
-                desc == "end" || text == "end" ||
-                desc == "close" || text == "close" ||
-                desc == "exit" || text == "exit" ||
-                desc == "stop" || text == "stop"
+            val key = "${clickBounds.left},${clickBounds.top},${clickBounds.right},${clickBounds.bottom}"
+            if (seenBounds.add(key)) {
+                bottomControls.add(TopRightItem(clickable, clickBounds, combinedLabel))
+            }
+
+            if (matchesGeminiEndLiveLabel(desc, text, viewId, combinedLabel)) {
+                semanticCandidates.add(TopRightItem(clickable, clickBounds, combinedLabel))
+            }
         }
 
-        return match?.let { findClickableSelfOrAncestor(it) ?: it }
+        if (logDiagnostics && bottomControls.isNotEmpty()) {
+            val now = SystemClock.elapsedRealtime()
+            if (now - lastDiagnosticLogElapsedMs > 2_000L) {
+                lastDiagnosticLogElapsedMs = now
+                val summary = bottomControls.joinToString(", ") {
+                    describeNodeWithBounds(it.node, it.bounds)
+                }
+                BridgeRuntimeState.addLog(
+                    title = "Gemini Bottom Bar",
+                    detail = summary,
+                    severity = LogSeverity.INFO
+                )
+            }
+        }
+
+        // Tier 1: Explicit semantic / ViewId match ("End", "End Live", "End conversation", "Close", etc.)
+        if (semanticCandidates.isNotEmpty()) {
+            val chosen = semanticCandidates
+                .filter { it.bounds.top >= bottomBarMinY }
+                .maxByOrNull { it.bounds.right }
+                ?: semanticCandidates.maxByOrNull { it.bounds.right }
+            if (chosen != null) {
+                return chosen.node
+            }
+        }
+
+        // Tier 2: Safe geometric fallback on Gemini Live's bottom control bar.
+        // Only fires when there is NO text composer (not on chat screen) AND at least one sibling
+        // Live-session control (Hold / Pause / Mute / Camera / Share Screen / Captions) is present.
+        if (!hasBottomTextComposer && bottomControls.size >= 2) {
+            val rowControls = bottomControls.filter { it.bounds.top >= bottomBarMinY }
+            val liveSessionAnchor = rowControls.firstOrNull { item ->
+                GEMINI_ACTIVE_SESSION_SIBLING_KEYWORDS.any { item.label.contains(it) }
+            }
+            if (liveSessionAnchor != null) {
+                val anchorY = liveSessionAnchor.bounds.centerY()
+                val maxRowDeltaY = (screenHeight * 0.08f).toInt().coerceAtLeast(80)
+                val sameRowRightCandidates = rowControls.filter { item ->
+                    item != liveSessionAnchor &&
+                        abs(item.bounds.centerY() - anchorY) <= maxRowDeltaY &&
+                        !isGeminiEndExcludedLabel(item.label) &&
+                        !matchesGeminiLiveKeyword(item.label)
+                }
+                val rightmost = sameRowRightCandidates.maxByOrNull { it.bounds.centerX() }
+                if (rightmost != null) {
+                    return rightmost.node
+                }
+            }
+        }
+
+        return null
+    }
+
+    private fun matchesGeminiEndLiveLabel(
+        desc: String,
+        text: String,
+        viewId: String,
+        combinedLabel: String
+    ): Boolean {
+        if (combinedLabel.isBlank()) return false
+        if (isGeminiEndExcludedLabel(combinedLabel)) return false
+        // Never mistake the "Start Live" / "Gemini Live" launcher button for an End button
+        if (matchesGeminiLiveKeyword(combinedLabel) &&
+            !GEMINI_END_LIVE_KEYWORDS.any { combinedLabel.contains(it) }
+        ) {
+            return false
+        }
+
+        if (GEMINI_END_LIVE_KEYWORDS.any { combinedLabel.contains(it) }) return true
+        if (GEMINI_END_EXACT_TOKENS.any { token ->
+                desc == token || text == token || combinedLabel == token
+            }
+        ) {
+            return true
+        }
+        return viewId.contains("end") && !viewId.contains("send") && !viewId.contains("friend")
+    }
+
+    private fun isGeminiEndExcludedLabel(lowerLabel: String): Boolean {
+        if (lowerLabel.isBlank()) return false
+        return GEMINI_END_EXCLUDED_KEYWORDS.any { lowerLabel.contains(it) }
     }
 
     private fun matchesGeminiLiveKeyword(lowerLabel: String): Boolean {
@@ -1860,16 +2112,81 @@ class MuseCallAccessibilityService : AccessibilityService() {
 
         private val GEMINI_END_LIVE_KEYWORDS = listOf(
             "end live",
+            "end gemini live",
+            "end conversation",
+            "end session",
+            "end chat",
+            "end call",
+            "end voice",
             "stop live",
             "exit live",
             "leave live",
             "close live",
+            "close conversation",
+            "close session",
+            "finish live",
             "end_live",
+            "live_end",
             "stop_live",
             "end-live",
+            "end_button",
+            "close_button",
+            "end_call",
+            "end-call",
             "hang up",
             "hang_up",
+            "hangup",
             "disconnect"
+        )
+
+        private val GEMINI_END_EXACT_TOKENS = listOf(
+            "end",
+            "close",
+            "exit",
+            "stop",
+            "leave",
+            "finish",
+            "dismiss",
+            "x"
+        )
+
+        private val GEMINI_END_EXCLUDED_KEYWORDS = listOf(
+            "mute",
+            "unmute",
+            "hold",
+            "pause",
+            "resume",
+            "camera",
+            "video",
+            "share screen",
+            "screen share",
+            "captions",
+            "transcript",
+            "flashlight",
+            "switch camera",
+            "send",
+            "attach",
+            "microphone",
+            "mic",
+            "keyboard"
+        )
+
+        private val GEMINI_ACTIVE_SESSION_SIBLING_KEYWORDS = listOf(
+            "hold",
+            "pause",
+            "resume",
+            "mute",
+            "unmute",
+            "share screen",
+            "screen share",
+            "turn on camera",
+            "turn off camera",
+            "camera",
+            "video",
+            "captions",
+            "transcript",
+            "flashlight",
+            "switch camera"
         )
 
         @Volatile

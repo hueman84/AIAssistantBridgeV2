@@ -20,11 +20,13 @@ class MuseMediaListenerService : NotificationListenerService() {
     override fun onListenerConnected() {
         super.onListenerConnected()
         isConnected = true
+        instanceRef = java.lang.ref.WeakReference(this)
         refreshTrackedMusicPackage(applicationContext)
     }
 
     override fun onListenerDisconnected() {
         isConnected = false
+        instanceRef = java.lang.ref.WeakReference(null)
         super.onListenerDisconnected()
     }
 
@@ -33,7 +35,33 @@ class MuseMediaListenerService : NotificationListenerService() {
         private var isConnected: Boolean = false
 
         @Volatile
+        private var instanceRef: java.lang.ref.WeakReference<MuseMediaListenerService?> =
+            java.lang.ref.WeakReference(null)
+
+        @Volatile
         private var lastExternalMusicPackage: String? = null
+
+        private val GEMINI_NOTIF_END_KEYWORDS = listOf(
+            "end",
+            "stop",
+            "hang up",
+            "disconnect",
+            "close",
+            "exit",
+            "leave",
+            "finish"
+        )
+
+        private val GEMINI_NOTIF_EXCLUDED_ACTION_KEYWORDS = listOf(
+            "mute",
+            "unmute",
+            "hold",
+            "pause",
+            "resume",
+            "camera",
+            "video",
+            "share"
+        )
 
         fun isEnabled(context: Context): Boolean {
             if (isConnected) return true
@@ -50,6 +78,80 @@ class MuseMediaListenerService : NotificationListenerService() {
                 if (entry == expected) return true
             }
             return false
+        }
+
+        fun isConnectedListener(): Boolean = isConnected && instanceRef.get() != null
+
+        /**
+         * Returns true if Google Gemini / Google App currently has an active ongoing
+         * Gemini Live session notification posted in the status bar.
+         */
+        fun isGeminiLiveNotificationActive(): Boolean {
+            return findActiveGeminiLiveNotification() != null
+        }
+
+        /**
+         * Attempts to end an active Gemini Live session immediately by invoking the
+         * "End" / "Stop" action on Gemini Live's ongoing foreground notification.
+         * Works even while Gemini is minimized or behind the lock screen.
+         */
+        fun endGeminiLiveViaNotification(): String? {
+            val sbn = findActiveGeminiLiveNotification() ?: return null
+            val actions = sbn.notification?.actions ?: return null
+            val endAction = actions.firstOrNull { action ->
+                val title = action.title?.toString()?.trim()?.lowercase().orEmpty()
+                if (title.isBlank()) return@firstOrNull false
+                if (GEMINI_NOTIF_EXCLUDED_ACTION_KEYWORDS.any { title.contains(it) }) {
+                    return@firstOrNull false
+                }
+                GEMINI_NOTIF_END_KEYWORDS.any { title.contains(it) }
+            } ?: return null
+
+            val actionLabel = endAction.title?.toString()?.trim().orEmpty().ifBlank { "End" }
+            val sent = runCatching {
+                endAction.actionIntent?.send()
+                true
+            }.getOrDefault(false)
+            return if (sent) actionLabel else null
+        }
+
+        private fun findActiveGeminiLiveNotification(): android.service.notification.StatusBarNotification? {
+            val service = instanceRef.get() ?: return null
+            if (!isConnected) return null
+            val notifications = runCatching { service.activeNotifications }.getOrNull() ?: return null
+
+            return notifications.firstOrNull { sbn ->
+                if (!BridgeRuntimeState.isGeminiPackage(sbn.packageName)) return@firstOrNull false
+                val notif = sbn.notification ?: return@firstOrNull false
+                val extras = notif.extras
+                val title = extras?.getCharSequence(android.app.Notification.EXTRA_TITLE)?.toString()?.lowercase().orEmpty()
+                val text = extras?.getCharSequence(android.app.Notification.EXTRA_TEXT)?.toString()?.lowercase().orEmpty()
+                val subText = extras?.getCharSequence(android.app.Notification.EXTRA_SUB_TEXT)?.toString()?.lowercase().orEmpty()
+                val actionTitles = notif.actions?.joinToString(" ") {
+                    it.title?.toString()?.lowercase().orEmpty()
+                }.orEmpty()
+                val combined = "$title $text $subText $actionTitles"
+
+                val hasLiveHint = combined.contains("live") ||
+                    combined.contains("gemini") && (
+                        combined.contains("listening") ||
+                            combined.contains("speaking") ||
+                            combined.contains("on hold") ||
+                            combined.contains("muted") ||
+                            combined.contains("in conversation")
+                        )
+                val hasSessionControlAction = notif.actions?.any { action ->
+                    val act = action.title?.toString()?.lowercase().orEmpty()
+                    act.contains("end") || act.contains("hold") || act.contains("mute") || act.contains("pause")
+                } == true
+
+                val isOngoingOrCall = sbn.isOngoing ||
+                    (notif.flags and android.app.Notification.FLAG_ONGOING_EVENT) != 0 ||
+                    (notif.flags and android.app.Notification.FLAG_FOREGROUND_SERVICE) != 0 ||
+                    notif.category == android.app.Notification.CATEGORY_CALL
+
+                isOngoingOrCall && (hasLiveHint || hasSessionControlAction)
+            }
         }
 
         fun lastTrackedMusicPackage(): String? = lastExternalMusicPackage

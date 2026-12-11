@@ -73,7 +73,7 @@
     <string name="toggle_volume_swipe_start_title">2× Swipe Down to Start Call</string>
     <string name="toggle_volume_swipe_start_desc">Two quick volume-down swipes on your glasses start a voice session and restore volume.</string>
     <string name="toggle_volume_swipe_end_title">2× Swipe Down to Hang Up</string>
-    <string name="toggle_volume_swipe_end_desc">Two quick volume-down swipes on your glasses end the active call immediately and restore your previous call volume.</string>
+    <string name="toggle_volume_swipe_end_desc">Two quick volume-down swipes on your glasses end the active Meta Muse or Gemini Live session immediately and restore your previous volume.</string>
     <string name="toggle_keep_music_focus_title">Keep Music Focused After Hang Up</string>
     <string name="toggle_keep_music_focus_desc_on">On: leaves your music app in focus indefinitely after hang-up until music plays &amp; pauses again.</string>
     <string name="toggle_keep_music_focus_desc_off">Off: yields to music for 12s after hang-up, then reclaims gesture focus (1× tap still resumes music).</string>

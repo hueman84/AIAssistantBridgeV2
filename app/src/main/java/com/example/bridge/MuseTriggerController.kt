@@ -75,19 +75,42 @@ object MuseTriggerController {
         val isKeyguardLocked = keyguardManager.isKeyguardLocked
         val isScreenOff = !powerManager.isInteractive
 
-        val liveCallDetected = a11yService?.isLiveCallCurrentlyDetected() == true
-        val startCallVisibleOnScreen = !isKeyguardLocked &&
-            a11yService?.isChatScreenStartCallVisible() == true
+        val detectedLiveTarget = a11yService?.detectActiveLiveCallTarget()
+        val geminiNotifActive = MuseMediaListenerService.isGeminiLiveNotificationActive()
+        val trackedTarget = BridgeRuntimeState.activeCallTarget.value
+        val candidateActiveTarget = detectedLiveTarget
+            ?: (if (geminiNotifActive) TargetAssistant.GEMINI_LIVE else null)
+            ?: trackedTarget
+
+        val startCallVisibleOnScreen = !isKeyguardLocked && when (candidateActiveTarget) {
+            TargetAssistant.MUSE -> a11yService?.isChatScreenStartCallVisible() == true
+            TargetAssistant.GEMINI_LIVE -> !geminiNotifActive && a11yService?.isGeminiChatScreenIdleVisible() == true
+            null -> a11yService?.isChatScreenStartCallVisible() == true
+        }
         val voipAudioActive = audioManager.mode == AudioManager.MODE_IN_COMMUNICATION ||
+            audioManager.mode == AudioManager.MODE_IN_CALL ||
             BluetoothGlassesMonitor.isScoAudioActive(audioManager)
-        val callIsActive = liveCallDetected ||
-            (!startCallVisibleOnScreen &&
-                BridgeRuntimeState.isCallSessionActive.value &&
-                (isKeyguardLocked || voipAudioActive))
+        val recordingActive = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            runCatching { audioManager.activeRecordingConfigurations.isNotEmpty() }.getOrDefault(false)
+
+        val geminiTrackedActive = candidateActiveTarget == TargetAssistant.GEMINI_LIVE &&
+            BridgeRuntimeState.isCallSessionActive.value &&
+            !startCallVisibleOnScreen &&
+            (isKeyguardLocked || voipAudioActive || recordingActive || audioManager.isMusicActive || a11yService?.isInGeminiWindow() == true)
+        val museTrackedActive = candidateActiveTarget == TargetAssistant.MUSE &&
+            BridgeRuntimeState.isCallSessionActive.value &&
+            !startCallVisibleOnScreen &&
+            (isKeyguardLocked || voipAudioActive)
+
+        val callIsActive = detectedLiveTarget != null ||
+            geminiNotifActive ||
+            geminiTrackedActive ||
+            museTrackedActive
+
         if (!callIsActive && BridgeRuntimeState.isCallSessionActive.value) {
             BridgeRuntimeState.setCallSessionActive(false)
         }
-        val activeTarget = BridgeRuntimeState.activeCallTarget.value ?: TargetAssistant.MUSE
+        val activeTarget = candidateActiveTarget ?: targetAssistant
         val isVolumeHangUp = source == TriggerSource.VOLUME_DOUBLE_SWIPE_DOWN && settings.volumeSwipeToEndCall
         val isHangUpOnlySignal = source == TriggerSource.HEADSET_HANGUP_SIGNAL ||
             source == TriggerSource.GLASSES_HFP_END ||
@@ -96,7 +119,7 @@ object MuseTriggerController {
             callIsActive &&
             (isHangUpOnlySignal || activeTarget == targetAssistant)
 
-        // Trigger again while a live voice session is active -> Hang Up on the very first trigger
+        // Trigger again while a live voice session is active -> End session on the very first trigger
         if (shouldHangUp) {
             BridgeRuntimeState.addLog(
                 title = "Hang-Up Triggered (${activeTarget.shortLabel})",
@@ -104,43 +127,49 @@ object MuseTriggerController {
                 severity = LogSeverity.TRIGGER
             )
 
-            // If screen was re-locked during the call, unlock -> tap End Call -> re-lock
-            if (isKeyguardLocked && settings.autoUnlockAndRelock) {
-                val hasPin = SecurePinStorage(context).hasSavedPin()
-                if (hasPin && a11yService != null) {
-                    BridgeRuntimeState.markStartedFromLockedScreen(true, windowMs = 40_000L)
-                    BridgeRuntimeState.armAccessibilityAction(
-                        action = PendingAccessibilityAction.END_CALL,
-                        target = activeTarget,
-                        windowMs = 35_000L
+            // Fast-path for Gemini Live when locked or backgrounded: invoke the ongoing notification's End action first.
+            if (activeTarget == TargetAssistant.GEMINI_LIVE &&
+                (isKeyguardLocked || detectedLiveTarget != TargetAssistant.GEMINI_LIVE)
+            ) {
+                val notifAction = MuseMediaListenerService.endGeminiLiveViaNotification()
+                if (notifAction != null) {
+                    BridgeRuntimeState.addLog(
+                        title = "Ending Gemini Live (Notification)",
+                        detail = "Sent \"$notifAction\" action; verifying session closure",
+                        severity = LogSeverity.SUCCESS
                     )
-                    wakeDeviceFull(context, powerManager)
-                    waitForDeviceUnlockThenExecute(
-                        appContext = context.applicationContext,
-                        settings = settings,
-                        action = PendingAccessibilityAction.END_CALL,
-                        targetAssistant = activeTarget
-                    )
-                    a11yService.performHandsFreeUnlock(autoConfirmPin = settings.autoConfirmPin)
+                    val appContext = context.applicationContext
+                    controllerScope.launch {
+                        delay(850L)
+                        val stillRunning = MuseMediaListenerService.isGeminiLiveNotificationActive() ||
+                            MuseCallAccessibilityService.getInstance()?.detectActiveLiveCallTarget() == TargetAssistant.GEMINI_LIVE
+                        if (!stillRunning) {
+                            endAudioSession(appContext, reason = "Ended Gemini Live ($notifAction)")
+                        } else {
+                            executeUiHangUpFlow(
+                                context = appContext,
+                                source = source,
+                                settings = settings,
+                                activeTarget = activeTarget,
+                                isKeyguardLocked = keyguardManager.isKeyguardLocked,
+                                powerManager = powerManager,
+                                a11yService = MuseCallAccessibilityService.getInstance()
+                            )
+                        }
+                    }
                     return
                 }
             }
 
-            BridgeRuntimeState.markStartedFromLockedScreen(false)
-            BridgeRuntimeState.armAccessibilityAction(
-                action = PendingAccessibilityAction.END_CALL,
-                target = activeTarget,
-                windowMs = 12_000L
+            executeUiHangUpFlow(
+                context = context,
+                source = source,
+                settings = settings,
+                activeTarget = activeTarget,
+                isKeyguardLocked = isKeyguardLocked,
+                powerManager = powerManager,
+                a11yService = a11yService
             )
-            val hungUpImmediately = a11yService?.triggerImmediateScanIfInTarget(
-                action = PendingAccessibilityAction.END_CALL,
-                target = activeTarget
-            ) == true
-            if (!hungUpImmediately && a11yService != null) {
-                launchTargetAssistantApp(context, activeTarget)
-            } else if (a11yService == null) {
-                endAudioSession(context, reason = "Second trigger (${source.label})")
-            }
             return
         }
 
@@ -233,6 +262,54 @@ object MuseTriggerController {
             }
         } else {
             launchTargetAssistantApp(context, targetAssistant)
+        }
+    }
+
+    private fun executeUiHangUpFlow(
+        context: Context,
+        source: TriggerSource,
+        settings: MuseBridgeSettings,
+        activeTarget: TargetAssistant,
+        isKeyguardLocked: Boolean,
+        powerManager: PowerManager,
+        a11yService: MuseCallAccessibilityService?
+    ) {
+        // If screen was re-locked during the session, unlock -> tap End -> re-lock
+        if (isKeyguardLocked && settings.autoUnlockAndRelock) {
+            val hasPin = SecurePinStorage(context).hasSavedPin()
+            if (hasPin && a11yService != null) {
+                BridgeRuntimeState.markStartedFromLockedScreen(true, windowMs = 40_000L)
+                BridgeRuntimeState.armAccessibilityAction(
+                    action = PendingAccessibilityAction.END_CALL,
+                    target = activeTarget,
+                    windowMs = 35_000L
+                )
+                wakeDeviceFull(context, powerManager)
+                waitForDeviceUnlockThenExecute(
+                    appContext = context.applicationContext,
+                    settings = settings,
+                    action = PendingAccessibilityAction.END_CALL,
+                    targetAssistant = activeTarget
+                )
+                a11yService.performHandsFreeUnlock(autoConfirmPin = settings.autoConfirmPin)
+                return
+            }
+        }
+
+        BridgeRuntimeState.markStartedFromLockedScreen(false)
+        BridgeRuntimeState.armAccessibilityAction(
+            action = PendingAccessibilityAction.END_CALL,
+            target = activeTarget,
+            windowMs = 12_000L
+        )
+        val hungUpImmediately = a11yService?.triggerImmediateScanIfInTarget(
+            action = PendingAccessibilityAction.END_CALL,
+            target = activeTarget
+        ) == true
+        if (!hungUpImmediately && a11yService != null) {
+            launchTargetAssistantApp(context, activeTarget)
+        } else if (a11yService == null) {
+            endAudioSession(context, reason = "Second trigger (${source.label})")
         }
     }
 
@@ -457,9 +534,14 @@ object MuseTriggerController {
             } else {
                 0L
             }
+            val isEnding = BridgeRuntimeState.getActivePendingAction() == PendingAccessibilityAction.END_CALL
             BridgeRuntimeState.addLog(
                 title = "Launched Gemini (+${elapsedMs}ms)",
-                detail = "Opened $launchMethod; scanning for Gemini Live button",
+                detail = if (isEnding) {
+                    "Opened $launchMethod; scanning for End Live button"
+                } else {
+                    "Opened $launchMethod; scanning for Gemini Live button"
+                },
                 severity = LogSeverity.SUCCESS
             )
             true
